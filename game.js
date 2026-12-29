@@ -4,8 +4,9 @@ const step = tau / 6;
 const rpmFactor = 60 / tau;
 const format = new Intl.NumberFormat("ru");
 const telegram = window.Telegram?.WebApp;
-const inTelegram = Boolean(telegram?.initData);
+const inTelegram = Boolean(telegram?.initData || (telegram?.platform && telegram.platform !== "unknown"));
 const cloud = inTelegram && telegram.isVersionAtLeast("6.9") ? telegram.CloudStorage : null;
+const device = inTelegram && telegram.isVersionAtLeast("9.0") ? telegram.DeviceStorage : null;
 const storageKey = "star_progress_v1";
 const telegramUser = telegram?.initDataUnsafe?.user?.id;
 const cacheKey = !inTelegram ? storageKey : Number.isSafeInteger(telegramUser)
@@ -23,13 +24,17 @@ const catalog = {
   ribbons: { category: "accessory", name: "Ленты", cost: 55, detail: "Свисают с луча, а при разгоне вытягиваются в длинный шлейф." },
 };
 
-const initialProgress = { balance: 0, record: 0, owned: [], levels: { bearing: 0, spokes: 0 }, skin: "violet", accessory: "bare", updatedAt: 0 };
+const initialProgress = { balance: 0, record: 0, owned: [], levels: { bearing: 0, spokes: 0 }, skin: "violet", accessory: "bare", updatedAt: 0, startedOffline: false };
 let progress = { ...initialProgress };
 let loaded = false;
 let cloudLoaded = false;
+let cloudVerified = false;
 let revision = 0;
 let savedRevision = 0;
 let saving = false;
+let savingDevice = false;
+let localTimestamp = -1;
+let deviceTimestamp = -1;
 let saveTimer;
 
 function readProgress(raw) {
@@ -53,14 +58,35 @@ function readProgress(raw) {
     skin: equipped(parsed.skin, "skin", "violet"),
     accessory: equipped(parsed.accessory, "accessory", "bare"),
     updatedAt: amount(parsed.updatedAt),
+    startedOffline: parsed.startedOffline === true,
   };
 }
 
-function getCloudProgress() {
+function reconcileOfflineStart(remote) {
+  if (remote) {
+    progress.balance = Math.min(Number.MAX_SAFE_INTEGER, progress.balance + remote.balance);
+    progress.record = Math.max(progress.record, remote.record);
+    progress.owned = [...new Set([...progress.owned, ...remote.owned])];
+    for (const id of Object.keys(initialProgress.levels)) {
+      progress.levels[id] = Math.max(progress.levels[id], remote.levels[id]);
+    }
+    if (progress.skin === initialProgress.skin) progress.skin = remote.skin;
+    if (progress.accessory === initialProgress.accessory) progress.accessory = remote.accessory;
+  }
+  progress.startedOffline = false;
+  progress.updatedAt = Math.max(Date.now(), progress.updatedAt + 1, (remote?.updatedAt ?? 0) + 1);
+  revision++;
+  writeCache(JSON.stringify(progress), progress.updatedAt);
+  saveDevice();
+  updateStats();
+  if ($("shop").open) renderShop();
+}
+
+function storageRequest(storage, method, ...args) {
   return new Promise((resolve, reject) => {
-    const timeout = setTimeout(() => reject(new Error("CloudStorage timed out")), 4500);
+    const timeout = setTimeout(() => reject(new Error("Storage timed out")), 4500);
     try {
-      cloud.getItem(storageKey, (error, value) => {
+      storage[method](storageKey, ...args, (error, value) => {
         clearTimeout(timeout);
         if (error) reject(error);
         else resolve(value);
@@ -72,52 +98,84 @@ function getCloudProgress() {
   });
 }
 
-function writeCache(value) {
-  if (!cacheKey) return false;
+function writeCache(value, timestamp) {
+  if (!cacheKey) return;
   try {
     localStorage.setItem(cacheKey, value);
-    return true;
+    localTimestamp = timestamp;
   } catch {
-    return false;
+    // DeviceStorage and CloudStorage can still work when the WebView blocks localStorage.
+  }
+}
+
+function storedOnDevice() {
+  return Math.max(localTimestamp, deviceTimestamp) >= progress.updatedAt;
+}
+
+function showSaveStatus(message) {
+  $("save-status").textContent = message;
+}
+
+function showBackupStatus() {
+  const reason = cloud ? " · облако Telegram не подтвердило запись" : "";
+  const location = inTelegram ? "на устройстве" : "в браузере";
+  if (storedOnDevice()) showSaveStatus(`Прогресс сохранён ${location}${reason}`);
+  else if (savingDevice) showSaveStatus("Сохраняем на устройстве…");
+  else showSaveStatus(cloud ? "Прогресс пока не сохранён. Повторяем…" : "Хранилище недоступно · прогресс не сохранён");
+}
+
+async function saveDevice() {
+  if (!device || savingDevice || deviceTimestamp >= progress.updatedAt) return;
+  const timestamp = progress.updatedAt;
+  savingDevice = true;
+  try {
+    if (await storageRequest(device, "setItem", JSON.stringify(progress)) !== true) return;
+    deviceTimestamp = timestamp;
+    if (!saving && (!cloud || savedRevision !== revision)) showBackupStatus();
+  } catch {
+    // The local WebView cache and the cloud retry are independent of DeviceStorage.
+  } finally {
+    savingDevice = false;
+    if (timestamp !== progress.updatedAt) saveDevice();
+    else if (!cloud && !storedOnDevice()) showBackupStatus();
   }
 }
 
 async function loadProgress() {
-  $("save-status").textContent = "Загружаем прогресс…";
+  showSaveStatus("Загружаем прогресс…");
   let cached = null;
-  let remote = null;
   try {
     if (cacheKey) cached = readProgress(localStorage.getItem(cacheKey));
+    if (cached) localTimestamp = cached.updatedAt;
   } catch {
-    // A Telegram user can still restore from the cloud if the device cache is unavailable.
+    // The WebView's localStorage may be blocked.
   }
-  if (cloud) {
-    try {
-      remote = readProgress(await getCloudProgress());
-      cloudLoaded = true;
-    } catch {
-      cloudLoaded = false;
-    }
+  const read = async (storage) => storage ? readProgress(await storageRequest(storage, "getItem")) : null;
+  const [remoteResult, deviceResult] = await Promise.allSettled([read(cloud), read(device)]);
+  cloudLoaded = Boolean(cloud && remoteResult.status === "fulfilled");
+  const remote = cloudLoaded ? remoteResult.value : null;
+  const backup = deviceResult.status === "fulfilled" ? deviceResult.value : null;
+  if (backup) {
+    deviceTimestamp = backup.updatedAt;
+    if (!cached || backup.updatedAt > cached.updatedAt) cached = backup;
   }
-  if (cloud && !cloudLoaded && !cached) {
-    $("save-status").textContent = "Не удалось загрузить прогресс из Telegram.";
-    const retry = document.createElement("button");
-    retry.type = "button";
-    retry.textContent = "Повторить";
-    retry.addEventListener("click", loadProgress);
-    $("save-status").append(" ", retry);
-    return;
+  const pending = Boolean(cloud && cached && (cached.startedOffline || !cloudLoaded || !remote || cached.updatedAt > remote.updatedAt));
+  progress = pending ? cached : (remote ?? cached ?? {
+    ...initialProgress,
+    levels: { ...initialProgress.levels },
+    startedOffline: Boolean(cloud && !cloudLoaded),
+  });
+  if (remote || cached) {
+    writeCache(JSON.stringify(progress), progress.updatedAt);
+    saveDevice();
   }
-  const pending = Boolean(cloud && cached && (!cloudLoaded || !remote || cached.updatedAt > remote.updatedAt));
-  progress = pending ? cached : (remote ?? cached ?? { ...initialProgress, levels: { ...initialProgress.levels } });
-  if (remote || cached) writeCache(JSON.stringify(progress));
   loaded = true;
   updateStats();
-  $("open-shop").disabled = false;
-  $("open-card").disabled = false;
-  $("save-status").textContent = cloud
-    ? "Прогресс в облаке Telegram"
-    : inTelegram ? "Сохранение на устройстве. Для облака обнови Telegram." : "Прогресс в этом браузере";
+  for (const id of ["open-shop", "open-card", "spin-up", "spin-down"]) $(id).disabled = false;
+  if (cloudLoaded && remote && !pending) showSaveStatus("Прогресс загружен из Telegram");
+  else if (cached) showBackupStatus();
+  else if (cloud && !cloudLoaded) showSaveStatus("Облако Telegram недоступно · сохраняем на устройстве");
+  else showSaveStatus("Очки сохраняются автоматически после полного оборота");
   if (pending) {
     revision++;
     saveProgress();
@@ -127,54 +185,53 @@ async function loadProgress() {
 function markChanged() {
   progress.updatedAt = Math.max(Date.now(), progress.updatedAt + 1);
   revision++;
-  if (cloud) writeCache(JSON.stringify(progress));
+  writeCache(JSON.stringify(progress), progress.updatedAt);
+  saveDevice();
   saveProgress();
 }
 
 async function saveProgress() {
   if (!loaded || saving || revision === savedRevision) return;
+  if (!cloud) {
+    if (storedOnDevice()) savedRevision = revision;
+    showBackupStatus();
+    return;
+  }
   clearTimeout(saveTimer);
   saving = true;
-  if (cloud) $("save-status").textContent = "Сохраняем в Telegram…";
-  if (cloud && !cloudLoaded) {
-    try {
-      const remote = readProgress(await getCloudProgress());
+  showSaveStatus("Сохраняем в Telegram…");
+  try {
+    if (!cloudLoaded || progress.startedOffline) {
+      const remote = readProgress(await storageRequest(cloud, "getItem"));
       cloudLoaded = true;
-      if (remote && remote.updatedAt >= progress.updatedAt) {
+      if (progress.startedOffline) {
+        reconcileOfflineStart(remote);
+      } else if (remote && remote.updatedAt >= progress.updatedAt) {
         progress = remote;
         savedRevision = revision;
-        saving = false;
-        writeCache(JSON.stringify(progress));
+        writeCache(JSON.stringify(progress), progress.updatedAt);
+        saveDevice();
         updateStats();
         if ($("shop").open) renderShop();
-        $("save-status").textContent = "Прогресс загружен из Telegram";
+        showSaveStatus("Прогресс загружен из Telegram");
         return;
       }
-    } catch {
-      saving = false;
-      $("save-status").textContent = "Telegram недоступен. Повторяем синхронизацию…";
-      saveTimer = setTimeout(saveProgress, 3000);
-      return;
     }
-  }
-  const snapshot = JSON.stringify(progress);
-  const version = revision;
-  const complete = (ok) => {
-    saving = false;
-    if (ok) savedRevision = version;
-    $("save-status").textContent = ok
-      ? cloud ? "Прогресс сохранён в Telegram" : inTelegram ? "Прогресс сохранён на устройстве" : "Прогресс сохранён в браузере"
-      : "Сохранение не удалось. Повторяем…";
-    if (savedRevision !== revision) saveTimer = setTimeout(saveProgress, ok ? 500 : 3000);
-  };
-  try {
-    if (cloud) {
-      cloud.setItem(storageKey, snapshot, (error, stored) => complete(!error && stored));
-    } else {
-      complete(writeCache(snapshot));
+    const snapshot = JSON.stringify(progress);
+    const version = revision;
+    if (await storageRequest(cloud, "setItem", snapshot) !== true) throw new Error("Cloud write rejected");
+    if (!cloudVerified) {
+      if (await storageRequest(cloud, "getItem") !== snapshot) throw new Error("Cloud read-back mismatch");
+      cloudVerified = true;
     }
+    savedRevision = version;
+    if (savedRevision === revision) showSaveStatus("Прогресс сохранён в Telegram");
   } catch {
-    complete(false);
+    cloudVerified = false;
+    showBackupStatus();
+  } finally {
+    saving = false;
+    if (savedRevision !== revision) saveTimer = setTimeout(saveProgress, cloudVerified ? 500 : 3500);
   }
 }
 
@@ -185,7 +242,12 @@ let velocity = 0;
 let travel = 0;
 let score = 0;
 let stopped = true;
-let rhythmChain = 0;
+const resonanceWindow = 0.18;
+const flashDuration = 0.38;
+let combo = 0;
+let comboReward = 0;
+let lastHitTurn = null;
+let lastHitDirection = 0;
 let resonance = 0;
 let pendingImpulse = 0;
 let bearingNotice = 0;
@@ -212,16 +274,28 @@ function push(direction, force) {
     stopped = false;
     score = 0;
     travel = 0;
+    combo = 0;
+    comboReward = 0;
+    lastHitTurn = null;
+    resonance = 0;
+    updateCombo();
     updateStats();
   }
   const speed = Math.abs(velocity);
-  const aligned = speed > 1.5 && direction === Math.sign(velocity) && phaseDistance() < 0.18;
-  if (aligned && resonance < 0.32) {
-    rhythmChain = Math.min(rhythmChain + 1, 4);
-    resonance = 0.68;
+  const turn = Math.round(angle / tau);
+  const aligned = speed > 1.5 && direction === Math.sign(velocity) && phaseDistance() < resonanceWindow;
+  const hit = aligned && turn !== lastHitTurn;
+  if (hit) {
+    const consecutive = lastHitTurn === turn - direction && lastHitDirection === direction;
+    combo = consecutive ? combo + 1 : 1;
+    lastHitTurn = turn;
+    lastHitDirection = direction;
+    comboReward = Math.max(comboReward, Math.min(20, combo * 2));
+    resonance = flashDuration;
+    updateCombo();
     telegram?.HapticFeedback?.impactOccurred("light");
   }
-  const bonus = aligned ? 2.45 + rhythmChain * 0.2 : 1;
+  const bonus = hit ? 2.45 + Math.min(combo, 4) * 0.2 : 1;
   const resistance = 1 + (speed / (7 + progress.levels.bearing * 0.55)) ** 2;
   const upgrade = 0.39 + progress.levels.spokes * 0.126;
   const impulse = force * bonus * upgrade / resistance;
@@ -267,10 +341,14 @@ rotor.addEventListener("lostpointercapture", (event) => {
 });
 
 rotor.addEventListener("keydown", (event) => {
-  if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+  const direction = { ArrowLeft: -1, ArrowUp: -1, ArrowRight: 1, ArrowDown: 1 }[event.key];
+  if (!direction) return;
   event.preventDefault();
-  if (!event.repeat) push(event.key === "ArrowRight" ? 1 : -1, 2.35);
+  if (!event.repeat) push(direction, 2.35);
 });
+
+$("spin-up").addEventListener("click", () => push(-1, 2.35));
+$("spin-down").addEventListener("click", () => push(1, 2.35));
 
 rotor.addEventListener("wheel", (event) => {
   if (!loaded || event.ctrlKey || !event.deltaY) return;
@@ -288,10 +366,13 @@ function updateStats() {
   $("score").textContent = format.format(score);
 }
 
+function updateCombo() {
+  $("combo").textContent = combo ? `×${combo}` : "—";
+}
+
 function tick(dt) {
   resonance = Math.max(0, resonance - dt);
   bearingNotice = Math.max(0, bearingNotice - dt);
-  if (!resonance) rhythmChain = 0;
   if (!stopped) {
     const speed = Math.abs(velocity);
     const level = progress.levels.bearing;
@@ -308,10 +389,17 @@ function tick(dt) {
       pendingImpulse = 0;
     }
     const displacement = velocity * dt;
-    angle = (angle + displacement) % tau;
+    angle += displacement;
+    const nextHitAngle = (lastHitTurn + lastHitDirection) * tau;
+    const passedNextHit = (angle - nextHitAngle) * lastHitDirection > resonanceWindow;
+    if (combo && (velocity * lastHitDirection < 0 || passedNextHit)) {
+      combo = 0;
+      updateCombo();
+    }
     travel += Math.abs(displacement);
     if (travel >= tau) {
-      const points = 4 + Math.floor(speed / 5) + (rhythmChain > 0 ? 2 : 0);
+      const points = 4 + Math.floor(speed / 5) + comboReward;
+      comboReward = 0;
       travel -= tau;
       score += points;
       progress.balance += points;
@@ -323,6 +411,8 @@ function tick(dt) {
     if (Math.abs(velocity) < 0.18 && !pendingImpulse) {
       velocity = 0;
       stopped = true;
+      combo = 0;
+      updateCombo();
       saveProgress();
     }
   }
@@ -333,7 +423,7 @@ function tick(dt) {
   if (!hatStretch && hatSpringSpeed < 0) hatSpringSpeed = 0;
 }
 
-function drawStar(ctx, x, y, radius, rotation, colors, accessory, speed, stretch) {
+function drawStar(ctx, x, y, radius, rotation, colors, accessory, speed, stretch, flash = 0) {
   ctx.save();
   ctx.translate(x, y);
   ctx.rotate(rotation);
@@ -362,6 +452,21 @@ function drawStar(ctx, x, y, radius, rotation, colors, accessory, speed, stretch
   ctx.beginPath();
   ctx.arc(0, 0, radius * 0.065, 0, tau);
   ctx.fill();
+  if (flash > 0) {
+    ctx.save();
+    ctx.globalAlpha = flash;
+    ctx.strokeStyle = "#fff2ac";
+    ctx.shadowColor = "#ffb13b";
+    ctx.shadowBlur = radius * 0.38;
+    ctx.lineWidth = radius * 0.095;
+    ctx.lineCap = "round";
+    ctx.beginPath();
+    ctx.moveTo(-radius * 0.24, -radius * 0.584);
+    ctx.lineTo(0, -radius);
+    ctx.lineTo(radius * 0.24, -radius * 0.584);
+    ctx.stroke();
+    ctx.restore();
+  }
   ctx.fillStyle = "#ffda99";
   ctx.strokeStyle = "#211932";
   ctx.lineWidth = radius * 0.024;
@@ -407,7 +512,7 @@ function drawRotor() {
   const { width } = rotor;
   const center = width / 2;
   const speed = Math.abs(velocity);
-  const hot = speed > 1.5 && phaseDistance() < 0.18;
+  const hot = speed > 1.5 && phaseDistance() < resonanceWindow;
   context.clearRect(0, 0, width, width);
   const glow = context.createRadialGradient(center, center, 16, center, center, center);
   glow.addColorStop(0, "#30234e");
@@ -425,9 +530,10 @@ function drawRotor() {
   context.strokeStyle = hot ? "#ffda99" : "#cabbff";
   context.lineWidth = hot ? 6 : 3;
   context.beginPath();
-  context.arc(center, center, 177, -Math.PI / 2 - 0.18, -Math.PI / 2 + 0.18);
+  context.arc(center, center, 177, -Math.PI / 2 - resonanceWindow, -Math.PI / 2 + resonanceWindow);
   context.stroke();
-  drawStar(context, center, center, 101, angle, catalog[progress.skin].colors, progress.accessory, velocity, hatStretch);
+  drawStar(context, center, center, 101, angle % tau, catalog[progress.skin].colors, progress.accessory,
+    velocity, hatStretch, resonance / flashDuration);
 }
 
 function frame(time) {
@@ -440,9 +546,9 @@ function frame(time) {
   const rpm = String(Math.round(speed * rpmFactor));
   if ($("rpm").textContent !== rpm) $("rpm").textContent = rpm;
   $("speed").value = speed / speedLimit;
-  const hint = bearingNotice
+  const hint = resonance > 0 ? "Резонанс!" : bearingNotice
     ? progress.levels.bearing < maxLevel ? "Слабый подшипник · улучши в магазине" : "Предельная скорость подшипника"
-    : resonance > 0 ? "Резонанс!" : stopped ? "Проведи пальцем по кругу" : "Поймай отмеченный луч у метки";
+    : stopped ? "Проведи по кругу или нажми стрелку" : "Поймай отмеченный луч у метки";
   if ($("rhythm").textContent !== hint) $("rhythm").textContent = hint;
   requestAnimationFrame(frame);
 }
@@ -586,8 +692,15 @@ window.addEventListener("pagehide", saveProgress);
 telegram?.ready();
 if (inTelegram) {
   telegram.expand();
-  telegram.onEvent("deactivated", saveProgress);
-  telegram.onEvent("activated", saveProgress);
+  if (telegram.isVersionAtLeast("7.7")) telegram.disableVerticalSwipes();
+  telegram.onEvent("deactivated", () => {
+    if (loaded && revision) saveDevice();
+    saveProgress();
+  });
+  telegram.onEvent("activated", () => {
+    if (loaded && revision) saveDevice();
+    saveProgress();
+  });
 }
 loadProgress();
 requestAnimationFrame(frame);
