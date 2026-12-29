@@ -5,9 +5,9 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="theme-color" content="#10101b">
   <title>Раскрути звезду</title>
-  <link rel="stylesheet" href="./style.css">
+  <link rel="stylesheet" href="./style.css?v=2">
   <script src="https://telegram.org/js/telegram-web-app.js"></script>
-  <script type="module" src="./game.js"></script>
+  <script type="module" src="./game.js?v=2"></script>
 </head>
 <body>
   <main class="app">
@@ -20,7 +20,7 @@
       <div><small>Рекорд</small><strong id="record">0</strong></div>
     </div>
     <section class="arena" aria-label="Поле игры">
-      <canvas id="rotor" width="420" height="420" tabindex="0" aria-label="Раскрутить звезду. Проведи по кругу или нажми стрелку влево или вправо в такт."></canvas>
+      <canvas id="rotor" width="420" height="420" tabindex="0" aria-label="Раскрутить звезду. Проведи по кругу, покрути колёсико мыши или нажми стрелку влево или вправо."></canvas>
       <p id="rhythm" class="rhythm">Проведи пальцем по кругу</p>
       <p class="speed"><span id="rpm">0</span> об/мин</p>
       <meter id="speed" min="0" max="1" value="0" aria-label="Скорость вращения"></meter>
@@ -44,7 +44,7 @@
   </dialog>
   <dialog id="card">
     <div class="dialog-heading"><h2>Карточка рекорда</h2><form method="dialog"><button class="close" aria-label="Закрыть">×</button></form></div>
-    <img id="card-image" width="1080" height="1920" alt="Карточка с результатом" hidden>
+    <img id="card-image" width="1080" height="1920" alt="Карточка с результатом" draggable="false" hidden>
     <div class="actions">
       <a id="download" download="star-record.png">Сохранить PNG</a>
       <button id="share" type="button" hidden>Поделиться</button>

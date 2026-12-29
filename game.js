@@ -7,10 +7,14 @@ const telegram = window.Telegram?.WebApp;
 const inTelegram = Boolean(telegram?.initData);
 const cloud = inTelegram && telegram.isVersionAtLeast("6.9") ? telegram.CloudStorage : null;
 const storageKey = "star_progress_v1";
+const telegramUser = telegram?.initDataUnsafe?.user?.id;
+const cacheKey = !inTelegram ? storageKey : Number.isSafeInteger(telegramUser)
+  ? `${storageKey}_telegram_${telegramUser}` : null;
+const maxLevel = 10;
 
 const catalog = {
-  bearing: { category: "upgrade", name: "Подшипник", cost: 35, detail: "Звезда медленнее теряет скорость." },
-  spokes: { category: "upgrade", name: "Лёгкие лучи", cost: 75, detail: "Каждый толчок сильнее разгоняет звезду." },
+  bearing: { category: "upgrade", name: "Подшипник", cost: 12, detail: "На каждом уровне звезда дольше держит скорость." },
+  spokes: { category: "upgrade", name: "Лёгкие лучи", cost: 16, detail: "На каждом уровне толчки дают больше ускорения." },
   violet: { category: "skin", name: "Сиреневый лёд", cost: 0, colors: ["#7d62ff", "#e7d9ff"], detail: "Холодное сиреневое свечение." },
   rose: { category: "skin", name: "Розовый неон", cost: 45, colors: ["#de4ca0", "#ffcbde"], detail: "Розовый контур и тёплое свечение." },
   gold: { category: "skin", name: "Янтарь", cost: 90, colors: ["#ec904a", "#ffe4a3"], detail: "Янтарный контур и золотые блики." },
@@ -19,18 +23,19 @@ const catalog = {
   ribbons: { category: "accessory", name: "Ленты", cost: 55, detail: "Свисают с луча, а при разгоне вытягиваются в длинный шлейф." },
 };
 
-const initialProgress = { balance: 0, record: 0, owned: [], skin: "violet", accessory: "bare" };
+const initialProgress = { balance: 0, record: 0, owned: [], levels: { bearing: 0, spokes: 0 }, skin: "violet", accessory: "bare", updatedAt: 0 };
 let progress = { ...initialProgress };
 let loaded = false;
+let cloudLoaded = false;
 let revision = 0;
 let savedRevision = 0;
 let saving = false;
 let saveTimer;
 
 function readProgress(raw) {
-  if (!raw) return { ...initialProgress };
+  if (!raw) return null;
   const parsed = JSON.parse(raw);
-  if (!parsed || typeof parsed !== "object") return { ...initialProgress };
+  if (!parsed || typeof parsed !== "object") return null;
   const amount = (value) => Number.isSafeInteger(value) && value >= 0 ? value : 0;
   const owned = Array.isArray(parsed.owned)
     ? [...new Set(parsed.owned.filter((id) => Object.hasOwn(catalog, id)))]
@@ -41,28 +46,61 @@ function readProgress(raw) {
   return {
     balance: amount(parsed.balance),
     record: amount(parsed.record),
-    owned,
+    owned: owned.filter((id) => catalog[id].category !== "upgrade"),
+    levels: Object.fromEntries(Object.keys(initialProgress.levels).map((id) => [
+      id, Math.min(maxLevel, Math.max(amount(parsed.levels?.[id]), Number(owned.includes(id)))),
+    ])),
     skin: equipped(parsed.skin, "skin", "violet"),
     accessory: equipped(parsed.accessory, "accessory", "bare"),
+    updatedAt: amount(parsed.updatedAt),
   };
 }
 
 function getCloudProgress() {
   return new Promise((resolve, reject) => {
-    cloud.getItem(storageKey, (error, value) => error ? reject(error) : resolve(value));
+    const timeout = setTimeout(() => reject(new Error("CloudStorage timed out")), 4500);
+    try {
+      cloud.getItem(storageKey, (error, value) => {
+        clearTimeout(timeout);
+        if (error) reject(error);
+        else resolve(value);
+      });
+    } catch (error) {
+      clearTimeout(timeout);
+      reject(error);
+    }
   });
+}
+
+function writeCache(value) {
+  if (!cacheKey) return false;
+  try {
+    localStorage.setItem(cacheKey, value);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 async function loadProgress() {
   $("save-status").textContent = "Загружаем прогресс…";
+  let cached = null;
+  let remote = null;
   try {
-    if (inTelegram && !cloud) throw new Error("CloudStorage unavailable");
-    const raw = cloud ? await getCloudProgress() : localStorage.getItem(storageKey);
-    progress = readProgress(raw);
+    if (cacheKey) cached = readProgress(localStorage.getItem(cacheKey));
   } catch {
-    $("save-status").textContent = cloud
-      ? "Не удалось загрузить прогресс."
-      : inTelegram ? "Для облачного сохранения обнови Telegram." : "Хранилище браузера недоступно.";
+    // A Telegram user can still restore from the cloud if the device cache is unavailable.
+  }
+  if (cloud) {
+    try {
+      remote = readProgress(await getCloudProgress());
+      cloudLoaded = true;
+    } catch {
+      cloudLoaded = false;
+    }
+  }
+  if (cloud && !cloudLoaded && !cached) {
+    $("save-status").textContent = "Не удалось загрузить прогресс из Telegram.";
     const retry = document.createElement("button");
     retry.type = "button";
     retry.textContent = "Повторить";
@@ -70,31 +108,62 @@ async function loadProgress() {
     $("save-status").append(" ", retry);
     return;
   }
+  const pending = Boolean(cloud && cached && (!cloudLoaded || !remote || cached.updatedAt > remote.updatedAt));
+  progress = pending ? cached : (remote ?? cached ?? { ...initialProgress, levels: { ...initialProgress.levels } });
+  if (remote || cached) writeCache(JSON.stringify(progress));
   loaded = true;
   updateStats();
   $("open-shop").disabled = false;
   $("open-card").disabled = false;
-  $("save-status").textContent = cloud ? "Прогресс в облаке Telegram" : "Прогресс в этом браузере";
+  $("save-status").textContent = cloud
+    ? "Прогресс в облаке Telegram"
+    : inTelegram ? "Сохранение на устройстве. Для облака обнови Telegram." : "Прогресс в этом браузере";
+  if (pending) {
+    revision++;
+    saveProgress();
+  }
 }
 
-function markChanged(immediate = false) {
+function markChanged() {
+  progress.updatedAt = Math.max(Date.now(), progress.updatedAt + 1);
   revision++;
-  if (immediate) saveProgress();
-  else if (!saveTimer && !saving) saveTimer = setTimeout(saveProgress, 1500);
+  if (cloud) writeCache(JSON.stringify(progress));
+  saveProgress();
 }
 
-function saveProgress() {
-  clearTimeout(saveTimer);
-  saveTimer = undefined;
+async function saveProgress() {
   if (!loaded || saving || revision === savedRevision) return;
+  clearTimeout(saveTimer);
+  saving = true;
+  if (cloud) $("save-status").textContent = "Сохраняем в Telegram…";
+  if (cloud && !cloudLoaded) {
+    try {
+      const remote = readProgress(await getCloudProgress());
+      cloudLoaded = true;
+      if (remote && remote.updatedAt >= progress.updatedAt) {
+        progress = remote;
+        savedRevision = revision;
+        saving = false;
+        writeCache(JSON.stringify(progress));
+        updateStats();
+        if ($("shop").open) renderShop();
+        $("save-status").textContent = "Прогресс загружен из Telegram";
+        return;
+      }
+    } catch {
+      saving = false;
+      $("save-status").textContent = "Telegram недоступен. Повторяем синхронизацию…";
+      saveTimer = setTimeout(saveProgress, 3000);
+      return;
+    }
+  }
   const snapshot = JSON.stringify(progress);
   const version = revision;
-  saving = true;
   const complete = (ok) => {
     saving = false;
     if (ok) savedRevision = version;
     $("save-status").textContent = ok
-      ? cloud ? "Прогресс сохранён в Telegram" : "Прогресс сохранён в браузере"
+      ? cloud ? "Прогресс сохранён в Telegram" : inTelegram ? "Прогресс сохранён на устройстве" : "Прогресс сохранён в браузере"
       : "Сохранение не удалось. Повторяем…";
     if (savedRevision !== revision) saveTimer = setTimeout(saveProgress, ok ? 500 : 3000);
   };
@@ -102,8 +171,7 @@ function saveProgress() {
     if (cloud) {
       cloud.setItem(storageKey, snapshot, (error, stored) => complete(!error && stored));
     } else {
-      localStorage.setItem(storageKey, snapshot);
-      complete(true);
+      complete(writeCache(snapshot));
     }
   } catch {
     complete(false);
@@ -145,7 +213,7 @@ function push(direction, force) {
   }
   const bonus = aligned ? 2.45 + rhythmChain * 0.2 : 1;
   const resistance = 1 + (speed / 7) ** 2;
-  const upgrade = progress.owned.includes("spokes") ? 1.25 : 1;
+  const upgrade = 0.61 + progress.levels.spokes * 0.105;
   const impulse = force * bonus * upgrade / resistance;
   velocity = Math.max(-maxSpeed, Math.min(maxSpeed, velocity + direction * impulse));
 }
@@ -193,6 +261,16 @@ rotor.addEventListener("keydown", (event) => {
   if (!event.repeat) push(event.key === "ArrowRight" ? 1 : -1, 2.35);
 });
 
+rotor.addEventListener("wheel", (event) => {
+  if (!loaded || event.ctrlKey || !event.deltaY) return;
+  event.preventDefault();
+  const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? rotor.clientHeight : 1;
+  const force = Math.min(2.35, Math.abs(event.deltaY) * unit / 42);
+  push(Math.sign(event.deltaY), force);
+}, { passive: false });
+
+document.addEventListener("dragstart", (event) => event.preventDefault());
+
 function updateStats() {
   $("balance").textContent = format.format(progress.balance);
   $("record").textContent = format.format(progress.record);
@@ -204,8 +282,9 @@ function tick(dt) {
   if (!resonance) rhythmChain = 0;
   if (!stopped) {
     const speed = Math.abs(velocity);
-    const damping = (progress.owned.includes("bearing") ? 0.19 : 0.28) + speed * 0.021;
-    velocity = Math.sign(velocity) * Math.max(0, speed * Math.exp(-damping * dt) - 0.19 * dt);
+    const damping = 0.53 * 0.89 ** progress.levels.bearing + speed * 0.021;
+    const friction = 0.31 * 0.93 ** progress.levels.bearing;
+    velocity = Math.sign(velocity) * Math.max(0, speed * Math.exp(-damping * dt) - friction * dt);
     const displacement = velocity * dt;
     angle = (angle + displacement) % tau;
     travel += Math.abs(displacement);
@@ -345,30 +424,39 @@ function renderShop() {
   }
   const focused = document.activeElement?.dataset.item;
   const rows = Object.entries(catalog).filter(([, item]) => item.category === category).map(([id, item]) => {
+    const upgrade = item.category === "upgrade";
+    const level = upgrade ? progress.levels[id] : 0;
+    const cost = upgrade ? Math.ceil(item.cost * 1.48 ** level) : item.cost;
     const owned = item.cost === 0 || progress.owned.includes(id);
-    const equipped = category === "upgrade" ? owned : progress[category] === id;
+    const equipped = !upgrade && progress[category] === id;
     const row = document.createElement("article");
     row.className = "item";
     const description = document.createElement("div");
     const name = document.createElement("strong");
-    name.textContent = item.name;
+    name.textContent = upgrade ? `${item.name} · ${level}/${maxLevel}` : item.name;
     const detail = document.createElement("p");
     detail.textContent = item.detail;
     description.append(name, detail);
     const action = document.createElement("button");
     action.type = "button";
     action.dataset.item = id;
-    action.disabled = equipped || (!owned && progress.balance < item.cost);
-    action.textContent = equipped ? (category === "upgrade" ? "Куплено" : "Выбрано")
-      : owned ? "Надеть" : `Купить · ${item.cost}`;
+    action.disabled = upgrade ? level >= maxLevel || progress.balance < cost
+      : equipped || (!owned && progress.balance < cost);
+    action.textContent = upgrade ? (level >= maxLevel ? "Максимум" : `Улучшить · ${cost}`)
+      : equipped ? "Выбрано" : owned ? "Надеть" : `Купить · ${cost}`;
     action.addEventListener("click", () => {
-      if (!owned) {
-        if (progress.balance < item.cost) return;
-        progress.balance -= item.cost;
-        progress.owned.push(id);
+      if (upgrade ? progress.levels[id] !== level : equipped) return;
+      if (upgrade || !owned) {
+        if (level >= maxLevel || progress.balance < cost) return;
+        progress.balance -= cost;
       }
-      if (category !== "upgrade") progress[category] = id;
-      markChanged(true);
+      if (upgrade) {
+        progress.levels[id]++;
+      } else {
+        if (!owned) progress.owned.push(id);
+        progress[category] = id;
+      }
+      markChanged();
       updateStats();
       renderShop();
     });
@@ -454,6 +542,10 @@ document.addEventListener("visibilitychange", () => {
 });
 window.addEventListener("pagehide", saveProgress);
 telegram?.ready();
-if (inTelegram) telegram.expand();
+if (inTelegram) {
+  telegram.expand();
+  telegram.onEvent("deactivated", saveProgress);
+  telegram.onEvent("activated", saveProgress);
+}
 loadProgress();
 requestAnimationFrame(frame);
