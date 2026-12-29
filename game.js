@@ -1,7 +1,7 @@
 const $ = (id) => document.getElementById(id);
 const tau = Math.PI * 2;
 const step = tau / 6;
-const maxSpeed = 24;
+const rpmFactor = 60 / tau;
 const format = new Intl.NumberFormat("ru");
 const telegram = window.Telegram?.WebApp;
 const inTelegram = Boolean(telegram?.initData);
@@ -13,8 +13,8 @@ const cacheKey = !inTelegram ? storageKey : Number.isSafeInteger(telegramUser)
 const maxLevel = 10;
 
 const catalog = {
-  bearing: { category: "upgrade", name: "Подшипник", cost: 12, detail: "На каждом уровне звезда дольше держит скорость." },
-  spokes: { category: "upgrade", name: "Лёгкие лучи", cost: 16, detail: "На каждом уровне толчки дают больше ускорения." },
+  bearing: { category: "upgrade", name: "Подшипник", cost: 55, detail: "На каждом уровне звезда дольше держит скорость." },
+  spokes: { category: "upgrade", name: "Лёгкие лучи", cost: 75, detail: "На каждом уровне толчки дают больше ускорения." },
   violet: { category: "skin", name: "Сиреневый лёд", cost: 0, colors: ["#7d62ff", "#e7d9ff"], detail: "Холодное сиреневое свечение." },
   rose: { category: "skin", name: "Розовый неон", cost: 45, colors: ["#de4ca0", "#ffcbde"], detail: "Розовый контур и тёплое свечение." },
   gold: { category: "skin", name: "Янтарь", cost: 90, colors: ["#ec904a", "#ffe4a3"], detail: "Янтарный контур и золотые блики." },
@@ -187,13 +187,23 @@ let score = 0;
 let stopped = true;
 let rhythmChain = 0;
 let resonance = 0;
+let pendingImpulse = 0;
+let bearingNotice = 0;
 let hatStretch = 0;
 let hatSpringSpeed = 0;
 let lastFrame = 0;
 let gesture;
 
 function phaseDistance() {
-  return Math.abs(Math.round(angle / step) * step - angle);
+  return Math.abs(Math.atan2(Math.sin(angle), Math.cos(angle)));
+}
+
+function bearingSpeedLimit(level) {
+  return 4 + 2 * level;
+}
+
+function bearingAccelerationLimit(level) {
+  return 10 + 3 * level;
 }
 
 function push(direction, force) {
@@ -212,10 +222,11 @@ function push(direction, force) {
     telegram?.HapticFeedback?.impactOccurred("light");
   }
   const bonus = aligned ? 2.45 + rhythmChain * 0.2 : 1;
-  const resistance = 1 + (speed / 7) ** 2;
-  const upgrade = 0.61 + progress.levels.spokes * 0.105;
+  const resistance = 1 + (speed / (7 + progress.levels.bearing * 0.55)) ** 2;
+  const upgrade = 0.39 + progress.levels.spokes * 0.126;
   const impulse = force * bonus * upgrade / resistance;
-  velocity = Math.max(-maxSpeed, Math.min(maxSpeed, velocity + direction * impulse));
+  const buffer = bearingAccelerationLimit(progress.levels.bearing) * 0.25;
+  pendingImpulse = Math.max(-buffer, Math.min(buffer, pendingImpulse + direction * impulse));
 }
 
 function cursorAngle(event) {
@@ -279,12 +290,23 @@ function updateStats() {
 
 function tick(dt) {
   resonance = Math.max(0, resonance - dt);
+  bearingNotice = Math.max(0, bearingNotice - dt);
   if (!resonance) rhythmChain = 0;
   if (!stopped) {
     const speed = Math.abs(velocity);
-    const damping = 0.53 * 0.89 ** progress.levels.bearing + speed * 0.021;
-    const friction = 0.31 * 0.93 ** progress.levels.bearing;
-    velocity = Math.sign(velocity) * Math.max(0, speed * Math.exp(-damping * dt) - friction * dt);
+    const level = progress.levels.bearing;
+    const damping = 0.74 * 0.86 ** level + speed * 0.021 / (1 + level * 0.1);
+    const friction = 0.41 * 0.9 ** level;
+    const coast = Math.sign(velocity) * Math.max(0, speed * Math.exp(-damping * dt) - friction * dt);
+    const thrust = Math.sign(pendingImpulse) * Math.min(Math.abs(pendingImpulse), bearingAccelerationLimit(level) * dt);
+    pendingImpulse -= thrust;
+    const speedLimit = bearingSpeedLimit(level);
+    const nextVelocity = coast + thrust;
+    velocity = Math.max(-speedLimit, Math.min(speedLimit, nextVelocity));
+    if (velocity !== nextVelocity) {
+      bearingNotice = 1.1;
+      pendingImpulse = 0;
+    }
     const displacement = velocity * dt;
     angle = (angle + displacement) % tau;
     travel += Math.abs(displacement);
@@ -298,7 +320,7 @@ function tick(dt) {
       markChanged();
       if ($("shop").open) renderShop();
     }
-    if (Math.abs(velocity) < 0.18) {
+    if (Math.abs(velocity) < 0.18 && !pendingImpulse) {
       velocity = 0;
       stopped = true;
       saveProgress();
@@ -340,6 +362,13 @@ function drawStar(ctx, x, y, radius, rotation, colors, accessory, speed, stretch
   ctx.beginPath();
   ctx.arc(0, 0, radius * 0.065, 0, tau);
   ctx.fill();
+  ctx.fillStyle = "#ffda99";
+  ctx.strokeStyle = "#211932";
+  ctx.lineWidth = radius * 0.024;
+  ctx.beginPath();
+  ctx.arc(0, -radius * 0.84, radius * 0.062, 0, tau);
+  ctx.fill();
+  ctx.stroke();
 
   if (accessory === "hat") {
     const lift = radius * stretch;
@@ -407,10 +436,13 @@ function frame(time) {
   tick(dt);
   drawRotor();
   const speed = Math.abs(velocity);
-  const rpm = String(Math.round(speed * 60 / tau));
+  const speedLimit = bearingSpeedLimit(progress.levels.bearing);
+  const rpm = String(Math.round(speed * rpmFactor));
   if ($("rpm").textContent !== rpm) $("rpm").textContent = rpm;
-  $("speed").value = speed / maxSpeed;
-  const hint = resonance > 0 ? "Резонанс!" : stopped ? "Проведи пальцем по кругу" : "Поймай луч у метки";
+  $("speed").value = speed / speedLimit;
+  const hint = bearingNotice
+    ? progress.levels.bearing < maxLevel ? "Слабый подшипник · улучши в магазине" : "Предельная скорость подшипника"
+    : resonance > 0 ? "Резонанс!" : stopped ? "Проведи пальцем по кругу" : "Поймай отмеченный луч у метки";
   if ($("rhythm").textContent !== hint) $("rhythm").textContent = hint;
   requestAnimationFrame(frame);
 }
@@ -426,7 +458,7 @@ function renderShop() {
   const rows = Object.entries(catalog).filter(([, item]) => item.category === category).map(([id, item]) => {
     const upgrade = item.category === "upgrade";
     const level = upgrade ? progress.levels[id] : 0;
-    const cost = upgrade ? Math.ceil(item.cost * 1.48 ** level) : item.cost;
+    const cost = upgrade ? Math.ceil(item.cost * 1.55 ** level) : item.cost;
     const owned = item.cost === 0 || progress.owned.includes(id);
     const equipped = !upgrade && progress[category] === id;
     const row = document.createElement("article");
@@ -436,6 +468,16 @@ function renderShop() {
     name.textContent = upgrade ? `${item.name} · ${level}/${maxLevel}` : item.name;
     const detail = document.createElement("p");
     detail.textContent = item.detail;
+    if (id === "bearing") {
+      const currentRpm = Math.round(bearingSpeedLimit(level) * rpmFactor);
+      const currentAcceleration = bearingAccelerationLimit(level);
+      detail.textContent = `Предел сейчас — ${currentRpm} об/мин и ${currentAcceleration} рад/с².`;
+      if (level < maxLevel) {
+        const nextRpm = Math.round(bearingSpeedLimit(level + 1) * rpmFactor);
+        const nextAcceleration = bearingAccelerationLimit(level + 1);
+        detail.textContent += ` На следующем уровне — ${nextRpm} об/мин и ${nextAcceleration} рад/с².`;
+      }
+    }
     description.append(name, detail);
     const action = document.createElement("button");
     action.type = "button";
